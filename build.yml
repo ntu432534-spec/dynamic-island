@@ -1,0 +1,544 @@
+name: Build APK
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Create project files
+        run: |
+          mkdir -p IslandApp/app/src/main/java/com/example/island
+          cat > IslandApp/settings.gradle.kts <<'EOF'
+          pluginManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          dependencyResolutionManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+          }
+          rootProject.name = "IslandApp"
+          include(":app")
+          EOF
+          cat > IslandApp/build.gradle.kts <<'EOF'
+          plugins {
+              id("com.android.application") version "8.5.2" apply false
+              id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+          }
+          EOF
+          cat > IslandApp/app/build.gradle.kts <<'EOF'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+
+          android {
+              namespace = "com.example.island"
+              compileSdk = 34
+
+              defaultConfig {
+                  applicationId = "com.example.island"
+                  minSdk = 26
+                  targetSdk = 34
+                  versionCode = 1
+                  versionName = "1.0"
+              }
+
+              buildTypes {
+                  release {
+                      isMinifyEnabled = false
+                  }
+              }
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions {
+                  jvmTarget = "17"
+              }
+          }
+          EOF
+          cat > IslandApp/app/src/main/AndroidManifest.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+              <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
+              <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+
+              <queries>
+                  <intent>
+                      <action android:name="android.intent.action.MAIN" />
+                      <category android:name="android.intent.category.LAUNCHER" />
+                  </intent>
+              </queries>
+
+              <application
+                  android:icon="@android:drawable/sym_def_app_icon"
+                  android:label="Dynamic Island"
+                  android:theme="@android:style/Theme.DeviceDefault.Light">
+
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+
+                  <service
+                      android:name=".IslandService"
+                      android:exported="false"
+                      android:foregroundServiceType="specialUse">
+                      <property
+                          android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                          android:value="overlay" />
+                  </service>
+
+                  <service
+                      android:name=".NotifListener"
+                      android:exported="true"
+                      android:label="Dynamic Island"
+                      android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE">
+                      <intent-filter>
+                          <action android:name="android.service.notification.NotificationListenerService" />
+                      </intent-filter>
+                  </service>
+              </application>
+          </manifest>
+          EOF
+          cat > IslandApp/app/src/main/java/com/example/island/MainActivity.kt <<'EOF'
+          package com.example.island
+
+          import android.Manifest
+          import android.app.Activity
+          import android.content.Intent
+          import android.net.Uri
+          import android.os.Build
+          import android.os.Bundle
+          import android.provider.Settings
+          import android.view.ViewGroup
+          import android.widget.Button
+          import android.widget.LinearLayout
+          import android.widget.ScrollView
+          import android.widget.TextView
+          import android.widget.Toast
+
+          class MainActivity : Activity() {
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+
+                  val pad = (20 * resources.displayMetrics.density).toInt()
+                  val root = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      setPadding(pad, pad * 2, pad, pad)
+                  }
+
+                  root.addView(TextView(this).apply {
+                      text = "Dynamic Island cho Android"
+                      textSize = 22f
+                  })
+
+                  fun btn(label: String, onClick: () -> Unit) {
+                      root.addView(Button(this).apply {
+                          text = label
+                          isAllCaps = false
+                          setOnClickListener { onClick() }
+                      }, LinearLayout.LayoutParams(
+                          ViewGroup.LayoutParams.MATCH_PARENT,
+                          ViewGroup.LayoutParams.WRAP_CONTENT
+                      ))
+                  }
+
+                  btn("1. Cấp quyền hiển thị trên ứng dụng khác") {
+                      startActivity(
+                          Intent(
+                              Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                              Uri.parse("package:$packageName")
+                          )
+                      )
+                  }
+                  btn("2. Cấp quyền đọc thông báo") {
+                      startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
+                  }
+                  btn("3. Bật Island") {
+                      if (!Settings.canDrawOverlays(this)) {
+                          Toast.makeText(this, "Chưa cấp quyền ở bước 1", Toast.LENGTH_SHORT).show()
+                      } else {
+                          startForegroundService(Intent(this, IslandService::class.java))
+                      }
+                  }
+                  btn("Tắt Island") {
+                      stopService(Intent(this, IslandService::class.java))
+                  }
+                  btn("Thử nghiệm") {
+                      val s = IslandService.instance
+                      if (s == null) {
+                          Toast.makeText(this, "Hãy bật Island trước", Toast.LENGTH_SHORT).show()
+                      } else {
+                          s.show("Xin chào bro 👋", "Dynamic Island trên Android nè", null)
+                      }
+                  }
+
+                  if (Build.VERSION.SDK_INT >= 33) {
+                      requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 1)
+                  }
+
+                  setContentView(ScrollView(this).apply { addView(root) })
+              }
+          }
+          EOF
+          cat > IslandApp/app/src/main/java/com/example/island/NotifListener.kt <<'EOF'
+          package com.example.island
+
+          import android.app.Notification
+          import android.service.notification.NotificationListenerService
+          import android.service.notification.StatusBarNotification
+
+          class NotifListener : NotificationListenerService() {
+
+              override fun onNotificationPosted(sbn: StatusBarNotification) {
+                  if (sbn.packageName == packageName) return
+                  val n = sbn.notification
+
+                  // Bỏ qua thông báo gom nhóm và thông báo "đang chạy" (nhạc, tải file...), trừ cuộc gọi
+                  if (n.flags and Notification.FLAG_GROUP_SUMMARY != 0) return
+                  if (n.flags and Notification.FLAG_ONGOING_EVENT != 0 &&
+                      n.category != Notification.CATEGORY_CALL
+                  ) return
+
+                  val extras = n.extras
+                  val title = extras.getCharSequence(Notification.EXTRA_TITLE)?.toString().orEmpty()
+                  val text = extras.getCharSequence(Notification.EXTRA_TEXT)?.toString().orEmpty()
+                  if (title.isEmpty() && text.isEmpty()) return
+
+                  val icon = try {
+                      packageManager.getApplicationIcon(sbn.packageName)
+                  } catch (e: Exception) {
+                      null
+                  }
+
+                  IslandService.instance?.show(title, text, icon) {
+                      try {
+                          n.contentIntent?.send()
+                      } catch (_: Exception) {
+                      }
+                  }
+              }
+          }
+          EOF
+          cat > IslandApp/app/src/main/java/com/example/island/IslandService.kt <<'EOF'
+          package com.example.island
+
+          import android.animation.Animator
+          import android.animation.AnimatorListenerAdapter
+          import android.animation.ValueAnimator
+          import android.app.Notification
+          import android.app.NotificationChannel
+          import android.app.NotificationManager
+          import android.app.Service
+          import android.content.BroadcastReceiver
+          import android.content.Context
+          import android.content.Intent
+          import android.content.IntentFilter
+          import android.content.pm.ServiceInfo
+          import android.graphics.Color
+          import android.graphics.Outline
+          import android.graphics.PixelFormat
+          import android.graphics.Typeface
+          import android.graphics.drawable.Drawable
+          import android.graphics.drawable.GradientDrawable
+          import android.os.BatteryManager
+          import android.os.Build
+          import android.os.Handler
+          import android.os.IBinder
+          import android.os.Looper
+          import android.text.TextUtils
+          import android.util.TypedValue
+          import android.view.Gravity
+          import android.view.View
+          import android.view.ViewGroup
+          import android.view.ViewOutlineProvider
+          import android.view.WindowManager
+          import android.view.animation.DecelerateInterpolator
+          import android.view.animation.OvershootInterpolator
+          import android.widget.FrameLayout
+          import android.widget.ImageView
+          import android.widget.LinearLayout
+          import android.widget.TextView
+
+          class IslandService : Service() {
+
+              companion object {
+                  @Volatile
+                  var instance: IslandService? = null
+
+                  // Chỉnh các số này cho khớp với lỗ camera máy bro
+                  const val TOP_MARGIN_DP = 8f      // khoảng cách từ mép trên màn hình
+                  const val COLLAPSED_W_DP = 120f   // độ rộng viên thuốc lúc thu gọn
+                  const val COLLAPSED_H_DP = 34f    // độ cao lúc thu gọn
+                  const val EXPANDED_H_DP = 76f     // độ cao lúc mở rộng
+                  const val MAX_W_DP = 360f         // độ rộng tối đa lúc mở rộng
+                  const val SHOW_MS = 4000L         // thời gian hiển thị
+                  private const val CHANNEL_ID = "island_channel"
+              }
+
+              private lateinit var wm: WindowManager
+              private val handler = Handler(Looper.getMainLooper())
+
+              private var root: FrameLayout? = null
+              private var lp: WindowManager.LayoutParams? = null
+              private var bg: GradientDrawable? = null
+              private var row: LinearLayout? = null
+              private var iconView: ImageView? = null
+              private var titleView: TextView? = null
+              private var textView: TextView? = null
+              private var animator: ValueAnimator? = null
+              private var onTap: (() -> Unit)? = null
+              private val collapseRunnable = Runnable { collapse() }
+
+              private fun px(dp: Float) = (dp * resources.displayMetrics.density).toInt()
+              private val expandedW: Int
+                  get() = minOf(px(MAX_W_DP), resources.displayMetrics.widthPixels - px(24f))
+
+              private val powerReceiver = object : BroadcastReceiver() {
+                  override fun onReceive(context: Context, intent: Intent) {
+                      val bm = getSystemService(BATTERY_SERVICE) as BatteryManager
+                      val level = bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY)
+                      show("Đang sạc ⚡", "Pin $level%", null)
+                  }
+              }
+
+              override fun onCreate() {
+                  super.onCreate()
+                  instance = this
+                  wm = getSystemService(WINDOW_SERVICE) as WindowManager
+
+                  val nm = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
+                  nm.createNotificationChannel(
+                      NotificationChannel(CHANNEL_ID, "Dynamic Island", NotificationManager.IMPORTANCE_MIN)
+                  )
+                  val notif = Notification.Builder(this, CHANNEL_ID)
+                      .setSmallIcon(android.R.drawable.ic_dialog_info)
+                      .setContentTitle("Dynamic Island đang chạy")
+                      .build()
+                  if (Build.VERSION.SDK_INT >= 34) {
+                      startForeground(1, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
+                  } else {
+                      startForeground(1, notif)
+                  }
+
+                  val filter = IntentFilter(Intent.ACTION_POWER_CONNECTED)
+                  if (Build.VERSION.SDK_INT >= 33) {
+                      registerReceiver(powerReceiver, filter, Context.RECEIVER_EXPORTED)
+                  } else {
+                      registerReceiver(powerReceiver, filter)
+                  }
+              }
+
+              override fun onStartCommand(intent: Intent?, flags: Int, startId: Int) = START_STICKY
+
+              override fun onBind(intent: Intent?): IBinder? = null
+
+              override fun onDestroy() {
+                  instance = null
+                  handler.removeCallbacksAndMessages(null)
+                  animator?.cancel()
+                  removeIsland()
+                  try {
+                      unregisterReceiver(powerReceiver)
+                  } catch (_: Exception) {
+                  }
+                  super.onDestroy()
+              }
+
+              /** Hiển thị Island với tiêu đề, nội dung, icon (có thể null) và hành động khi bấm vào. */
+              fun show(title: String, text: String, icon: Drawable?, tap: (() -> Unit)? = null) {
+                  handler.post {
+                      if (root == null) createIsland()
+                      onTap = tap
+                      titleView?.text = title
+                      textView?.text = text
+                      iconView?.apply {
+                          if (icon != null) {
+                              setImageDrawable(icon)
+                              visibility = View.VISIBLE
+                          } else {
+                              visibility = View.GONE
+                          }
+                      }
+                      handler.removeCallbacks(collapseRunnable)
+                      animateTo(expandedW, px(EXPANDED_H_DP), true)
+                      handler.postDelayed(collapseRunnable, SHOW_MS)
+                  }
+              }
+
+              private fun createIsland() {
+                  val bgd = GradientDrawable().apply {
+                      setColor(Color.BLACK)
+                      cornerRadius = px(COLLAPSED_H_DP) / 2f
+                  }
+                  val r = FrameLayout(this).apply {
+                      background = bgd
+                      clipToOutline = true
+                      setOnClickListener {
+                          onTap?.invoke()
+                          handler.removeCallbacks(collapseRunnable)
+                          collapse()
+                      }
+                  }
+
+                  val icon = ImageView(this).apply {
+                      scaleType = ImageView.ScaleType.CENTER_CROP
+                      outlineProvider = object : ViewOutlineProvider() {
+                          override fun getOutline(view: View, outline: Outline) {
+                              outline.setRoundRect(0, 0, view.width, view.height, px(10f).toFloat())
+                          }
+                      }
+                      clipToOutline = true
+                  }
+                  val title = TextView(this).apply {
+                      setTextColor(Color.WHITE)
+                      setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+                      typeface = Typeface.DEFAULT_BOLD
+                      isSingleLine = true
+                      ellipsize = TextUtils.TruncateAt.END
+                  }
+                  val text = TextView(this).apply {
+                      setTextColor(0xFFB0B0B0.toInt())
+                      setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                      isSingleLine = true
+                      ellipsize = TextUtils.TruncateAt.END
+                  }
+                  val col = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      addView(title)
+                      addView(text)
+                  }
+                  val rw = LinearLayout(this).apply {
+                      orientation = LinearLayout.HORIZONTAL
+                      gravity = Gravity.CENTER_VERTICAL
+                      setPadding(px(16f), 0, px(16f), 0)
+                      alpha = 0f
+                      addView(icon, LinearLayout.LayoutParams(px(36f), px(36f)))
+                      addView(
+                          col,
+                          LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                              marginStart = px(12f)
+                          }
+                      )
+                  }
+                  r.addView(
+                      rw,
+                      FrameLayout.LayoutParams(expandedW, ViewGroup.LayoutParams.MATCH_PARENT, Gravity.CENTER)
+                  )
+
+                  val p = WindowManager.LayoutParams(
+                      px(COLLAPSED_W_DP),
+                      px(COLLAPSED_H_DP),
+                      WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                      WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                          WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
+                          WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                          WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+                      PixelFormat.TRANSLUCENT
+                  ).apply {
+                      gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
+                      y = px(TOP_MARGIN_DP)
+                      if (Build.VERSION.SDK_INT >= 28) {
+                          layoutInDisplayCutoutMode =
+                              WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+                      }
+                  }
+
+                  root = r
+                  lp = p
+                  bg = bgd
+                  row = rw
+                  iconView = icon
+                  titleView = title
+                  textView = text
+                  wm.addView(r, p)
+              }
+
+              private fun collapse() {
+                  animateTo(px(COLLAPSED_W_DP), px(COLLAPSED_H_DP), false) { removeIsland() }
+              }
+
+              private fun animateTo(w: Int, h: Int, expanding: Boolean, end: (() -> Unit)? = null) {
+                  val p = lp ?: return
+                  val r = root ?: return
+                  animator?.cancel()
+
+                  val w0 = p.width
+                  val h0 = p.height
+                  val cw = px(COLLAPSED_W_DP)
+                  val ew = expandedW
+
+                  val a = ValueAnimator.ofFloat(0f, 1f)
+                  a.duration = if (expanding) 450L else 300L
+                  a.interpolator = if (expanding) OvershootInterpolator(0.9f) else DecelerateInterpolator()
+                  a.addUpdateListener {
+                      val f = it.animatedValue as Float
+                      p.width = (w0 + (w - w0) * f).toInt()
+                      p.height = (h0 + (h - h0) * f).toInt()
+                      bg?.cornerRadius = minOf(p.height / 2f, px(30f).toFloat())
+                      val prog = ((p.width - cw).toFloat() / (ew - cw)).coerceIn(0f, 1f)
+                      row?.alpha = ((prog - 0.5f) * 2f).coerceIn(0f, 1f)
+                      try {
+                          wm.updateViewLayout(r, p)
+                      } catch (_: Exception) {
+                      }
+                  }
+                  a.addListener(object : AnimatorListenerAdapter() {
+                      private var cancelled = false
+                      override fun onAnimationCancel(animation: Animator) {
+                          cancelled = true
+                      }
+
+                      override fun onAnimationEnd(animation: Animator) {
+                          if (!cancelled) end?.invoke()
+                      }
+                  })
+                  animator = a
+                  a.start()
+              }
+
+              private fun removeIsland() {
+                  root?.let {
+                      try {
+                          wm.removeView(it)
+                      } catch (_: Exception) {
+                      }
+                  }
+                  root = null
+                  lp = null
+                  bg = null
+                  row = null
+                  iconView = null
+                  titleView = null
+                  textView = null
+              }
+          }
+          EOF
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: android-actions/setup-android@v3
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.7
+      - run: gradle assembleDebug -p IslandApp
+      - uses: actions/upload-artifact@v4
+        with:
+          name: island-apk
+          path: IslandApp/app/build/outputs/apk/debug/app-debug.apk
