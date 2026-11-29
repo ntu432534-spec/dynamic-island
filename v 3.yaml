@@ -1,0 +1,1245 @@
+name: Build Alarm Weather APK
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Create alarm app files
+        run: |
+          mkdir -p AlarmApp/app/src/main/java/com/example/alarmweather
+          cat > AlarmApp/settings.gradle.kts <<'EOF'
+          pluginManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          dependencyResolutionManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+          }
+          rootProject.name = "AlarmApp"
+          include(":app")
+          EOF
+          cat > AlarmApp/build.gradle.kts <<'EOF'
+          plugins {
+              id("com.android.application") version "8.5.2" apply false
+              id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+          }
+          EOF
+          cat > AlarmApp/app/build.gradle.kts <<'EOF'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+
+          android {
+              namespace = "com.example.alarmweather"
+              compileSdk = 34
+
+              defaultConfig {
+                  applicationId = "com.example.alarmweather"
+                  minSdk = 26
+                  targetSdk = 34
+                  versionCode = 1
+                  versionName = "1.0"
+              }
+
+              buildTypes {
+                  release {
+                      isMinifyEnabled = false
+                  }
+              }
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions {
+                  jvmTarget = "17"
+              }
+          }
+          EOF
+          cat > AlarmApp/app/src/main/AndroidManifest.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+              <uses-permission android:name="android.permission.INTERNET" />
+              <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+              <uses-permission android:name="android.permission.VIBRATE" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
+              <uses-permission android:name="android.permission.USE_FULL_SCREEN_INTENT" />
+              <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+
+              <queries>
+                  <intent>
+                      <action android:name="android.intent.action.TTS_SERVICE" />
+                  </intent>
+              </queries>
+
+              <application
+                  android:icon="@android:drawable/sym_def_app_icon"
+                  android:label="Báo thức &amp; Thời tiết"
+                  android:theme="@android:style/Theme.DeviceDefault.Light">
+
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+
+                  <activity
+                      android:name=".AlarmActivity"
+                      android:exported="false"
+                      android:excludeFromRecents="true"
+                      android:showWhenLocked="true"
+                      android:turnScreenOn="true"
+                      android:theme="@android:style/Theme.DeviceDefault.NoActionBar.Fullscreen" />
+
+                  <service
+                      android:name=".AlarmService"
+                      android:exported="false"
+                      android:foregroundServiceType="mediaPlayback" />
+
+                  <receiver
+                      android:name=".AlarmReceiver"
+                      android:exported="false" />
+
+                  <receiver
+                      android:name=".BootReceiver"
+                      android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.BOOT_COMPLETED" />
+                      </intent-filter>
+                  </receiver>
+              </application>
+          </manifest>
+          EOF
+          cat > AlarmApp/app/src/main/java/com/example/alarmweather/Weather.kt <<'EOF'
+          package com.example.alarmweather
+
+          import org.json.JSONArray
+          import org.json.JSONObject
+          import java.net.HttpURLConnection
+          import java.net.URL
+          import java.net.URLEncoder
+          import kotlin.math.roundToInt
+
+          object Weather {
+
+              data class Day(
+                  val date: String,
+                  val code: Int,
+                  val max: Double,
+                  val min: Double,
+                  val rainMm: Double,
+                  val rainProb: Int
+              )
+
+              data class Result(
+                  val city: String,
+                  val temp: Double,
+                  val feels: Double,
+                  val humidity: Int,
+                  val wind: Double,
+                  val code: Int,
+                  val days: List<Day>
+              )
+
+              /** Tìm thành phố theo tên rồi lấy thời tiết hiện tại + dự báo 4 ngày (Open-Meteo, không cần API key). */
+              fun fetch(query: String): Result {
+                  val q = URLEncoder.encode(query, "UTF-8")
+                  val geo = JSONObject(get("https://geocoding-api.open-meteo.com/v1/search?name=$q&count=1&language=vi"))
+                  val results = geo.optJSONArray("results")
+                  if (results == null || results.length() == 0) {
+                      throw Exception("Không tìm thấy thành phố \"$query\"")
+                  }
+                  val r = results.getJSONObject(0)
+                  val lat = r.getDouble("latitude")
+                  val lon = r.getDouble("longitude")
+                  val country = r.optString("country", "")
+                  val name = r.optString("name", query) + if (country.isNotEmpty()) ", $country" else ""
+
+                  val url = "https://api.open-meteo.com/v1/forecast?latitude=$lat&longitude=$lon" +
+                      "&current=temperature_2m,apparent_temperature,relative_humidity_2m,weather_code,wind_speed_10m" +
+                      "&daily=weather_code,temperature_2m_max,temperature_2m_min,precipitation_sum,precipitation_probability_max" +
+                      "&timezone=auto&forecast_days=4"
+                  val w = JSONObject(get(url))
+                  val cur = w.getJSONObject("current")
+                  val d = w.getJSONObject("daily")
+                  val dates = d.getJSONArray("time")
+                  val codes = d.getJSONArray("weather_code")
+                  val maxs = d.getJSONArray("temperature_2m_max")
+                  val mins = d.getJSONArray("temperature_2m_min")
+                  val rain = d.getJSONArray("precipitation_sum")
+                  val prob = d.getJSONArray("precipitation_probability_max")
+                  val days = (0 until dates.length()).map {
+                      Day(
+                          dates.getString(it),
+                          codes.getInt(it),
+                          maxs.getDouble(it),
+                          mins.getDouble(it),
+                          dbl(rain, it),
+                          dbl(prob, it).roundToInt()
+                      )
+                  }
+                  return Result(
+                      city = name,
+                      temp = cur.getDouble("temperature_2m"),
+                      feels = cur.getDouble("apparent_temperature"),
+                      humidity = cur.getInt("relative_humidity_2m"),
+                      wind = cur.getDouble("wind_speed_10m"),
+                      code = cur.getInt("weather_code"),
+                      days = days
+                  )
+              }
+
+              private fun dbl(a: JSONArray, i: Int): Double = if (a.isNull(i)) 0.0 else a.getDouble(i)
+
+              private fun get(url: String): String {
+                  val c = URL(url).openConnection() as HttpURLConnection
+                  c.connectTimeout = 10000
+                  c.readTimeout = 10000
+                  try {
+                      return c.inputStream.bufferedReader().use { it.readText() }
+                  } finally {
+                      c.disconnect()
+                  }
+              }
+
+              /** Mã thời tiết WMO -> mô tả tiếng Việt (không emoji, dùng để đọc). */
+              fun plain(code: Int): String = when (code) {
+                  0 -> "Trời quang"
+                  1 -> "Ít mây"
+                  2 -> "Mây rải rác"
+                  3 -> "Nhiều mây"
+                  45, 48 -> "Sương mù"
+                  in 51..57 -> "Mưa phùn"
+                  in 61..67 -> "Mưa"
+                  in 71..77 -> "Tuyết"
+                  in 80..82 -> "Mưa rào"
+                  85, 86 -> "Tuyết rơi"
+                  95 -> "Dông"
+                  96, 99 -> "Dông, mưa đá"
+                  else -> "Thời tiết không rõ"
+              }
+
+              fun emoji(code: Int): String = when (code) {
+                  0 -> "☀️"
+                  1 -> "🌤️"
+                  2 -> "⛅"
+                  3 -> "☁️"
+                  45, 48 -> "🌫️"
+                  in 51..57 -> "🌦️"
+                  in 61..67 -> "🌧️"
+                  in 71..77 -> "❄️"
+                  in 80..82 -> "🌦️"
+                  85, 86 -> "🌨️"
+                  95, 96, 99 -> "⛈️"
+                  else -> "🌡️"
+              }
+
+              fun describe(code: Int): String = emoji(code) + " " + plain(code)
+
+              /** "2026-11-29" -> "29/11" */
+              fun shortDate(iso: String): String {
+                  val p = iso.split("-")
+                  return if (p.size == 3) "${p[2]}/${p[1]}" else iso
+              }
+
+              /** Lời nhắc theo thời tiết hôm nay: mưa to -> áo mưa, nóng, lạnh... */
+              fun advice(r: Result): String {
+                  val t = r.days.first()
+                  val heavyCodes = setOf(65, 67, 82, 95, 96, 99)
+                  val rainCodes = (51..67) + (80..82) + (95..99)
+                  val parts = ArrayList<String>()
+                  when {
+                      t.code in heavyCodes || t.rainMm >= 16 ->
+                          parts.add("Hôm nay có mưa to, nhớ mang áo mưa nhé!")
+                      t.code in rainCodes || t.rainMm >= 1 ->
+                          parts.add("Hôm nay có mưa, nhớ mang theo ô hoặc áo mưa.")
+                      t.rainProb >= 40 ->
+                          parts.add("Có khả năng mưa ${t.rainProb} phần trăm, nên mang theo ô.")
+                  }
+                  if (t.max >= 35) parts.add("Trời rất nóng, nhớ uống nhiều nước và che nắng.")
+                  if (t.min <= 15) parts.add("Trời lạnh, nhớ mặc ấm.")
+                  return parts.joinToString(" ")
+              }
+
+              /** Lời nhắc theo kiểu gọi "cậu chủ" cho báo thức. */
+              private fun masterAdvice(r: Result): String {
+                  val t = r.days.first()
+                  val rainCodes = (51..67) + (80..82) + (95..99)
+                  val parts = ArrayList<String>()
+                  if (t.code in rainCodes || t.rainMm >= 1 || t.rainProb >= 60) {
+                      parts.add("Cậu chủ ơi, hôm nay trời mưa, cậu chủ nhớ mặc áo mưa vào kẻo ốm nhé!")
+                  }
+                  if (t.max >= 33 && parts.isEmpty()) {
+                      parts.add("Hôm nay nắng to, cậu chủ nhớ mặc áo chống nắng vào nhé!")
+                  }
+                  if (t.min <= 17) {
+                      parts.add("Hôm nay trời lạnh, cậu chủ mặc thêm áo vào nhé!")
+                  }
+                  return parts.joinToString(" ")
+              }
+
+              const val GREETING = "Cậu chủ onichan ơi, dậy đi thôi!"
+              const val WISH = "Chúc cậu chủ onichan một ngày mới tốt lành, một buổi sáng thật tốt lành!"
+
+              /** Lời báo thức buổi sáng: gọi dậy, báo thời tiết, nhắc nhở, chúc. */
+              fun briefing(r: Result): String {
+                  val t = r.days.first()
+                  val place = r.city.substringBefore(",")
+                  val sb = StringBuilder()
+                  sb.append(GREETING).append(" ")
+                  sb.append("Hôm nay ở $place ${plain(t.code).lowercase()}. ")
+                  sb.append(
+                      "Nhiệt độ hiện tại ${r.temp.roundToInt()} độ C, " +
+                          "thấp nhất ${t.min.roundToInt()} độ, cao nhất ${t.max.roundToInt()} độ. "
+                  )
+                  val a = masterAdvice(r)
+                  if (a.isNotEmpty()) sb.append(a).append(" ")
+                  sb.append(WISH)
+                  return sb.toString()
+              }
+
+              /** Lời báo khi không lấy được thời tiết. */
+              fun fallback(): String =
+                  "$GREETING Em không lấy được thời tiết, cậu chủ kiểm tra mạng nhé. $WISH"
+          }
+          EOF
+          cat > AlarmApp/app/src/main/java/com/example/alarmweather/AlarmStore.kt <<'EOF'
+          package com.example.alarmweather
+
+          import android.app.AlarmManager
+          import android.app.PendingIntent
+          import android.content.Context
+          import android.content.Intent
+          import java.util.Calendar
+
+          const val ALL_DAYS = 127 // bit 0 = T2 ... bit 6 = CN
+
+          data class Alarm(
+              val id: Int,
+              val hour: Int,
+              val minute: Int,
+              var enabled: Boolean,
+              var days: Int = ALL_DAYS
+          ) {
+              fun label(): String = "%02d:%02d".format(hour, minute)
+
+              fun daysText(): String {
+                  val d = days and ALL_DAYS
+                  if (d == 0 || d == ALL_DAYS) return "Mỗi ngày"
+                  if (d == 31) return "T2 - T6"
+                  if (d == 96) return "Cuối tuần (T7, CN)"
+                  val names = arrayOf("T2", "T3", "T4", "T5", "T6", "T7", "CN")
+                  return (0..6).filter { d and (1 shl it) != 0 }.joinToString(", ") { names[it] }
+              }
+          }
+
+          object AlarmStore {
+
+              private const val SNOOZE_REQUEST = 999999
+              const val SNOOZE_ID = -2
+
+              private fun prefs(c: Context) = c.getSharedPreferences("alarms", Context.MODE_PRIVATE)
+
+              fun load(c: Context): MutableList<Alarm> {
+                  val raw = prefs(c).getString("list", "") ?: ""
+                  if (raw.isEmpty()) return mutableListOf()
+                  return raw.split(";").mapNotNull {
+                      val p = it.split(",")
+                      if (p.size >= 4) {
+                          Alarm(
+                              p[0].toInt(), p[1].toInt(), p[2].toInt(), p[3] == "1",
+                              if (p.size >= 5) p[4].toInt() else ALL_DAYS
+                          )
+                      } else null
+                  }.toMutableList()
+              }
+
+              private fun save(c: Context, list: List<Alarm>) {
+                  val raw = list.joinToString(";") {
+                      "${it.id},${it.hour},${it.minute},${if (it.enabled) 1 else 0},${it.days}"
+                  }
+                  prefs(c).edit().putString("list", raw).apply()
+              }
+
+              fun add(c: Context, hour: Int, minute: Int, days: Int = ALL_DAYS): Alarm {
+                  val list = load(c)
+                  val id = (list.maxOfOrNull { it.id } ?: 0) + 1
+                  val a = Alarm(id, hour, minute, true, if (days and ALL_DAYS == 0) ALL_DAYS else days)
+                  list.add(a)
+                  save(c, list)
+                  schedule(c, a)
+                  return a
+              }
+
+              fun remove(c: Context, id: Int) {
+                  val list = load(c)
+                  list.firstOrNull { it.id == id }?.let { cancel(c, it) }
+                  save(c, list.filter { it.id != id })
+              }
+
+              fun setEnabled(c: Context, id: Int, on: Boolean) {
+                  val list = load(c)
+                  val a = list.firstOrNull { it.id == id } ?: return
+                  a.enabled = on
+                  save(c, list)
+                  if (on) schedule(c, a) else cancel(c, a)
+              }
+
+              fun setDays(c: Context, id: Int, days: Int) {
+                  val list = load(c)
+                  val a = list.firstOrNull { it.id == id } ?: return
+                  a.days = if (days and ALL_DAYS == 0) ALL_DAYS else days
+                  save(c, list)
+                  if (a.enabled) schedule(c, a)
+              }
+
+              fun rescheduleAll(c: Context) {
+                  load(c).filter { it.enabled }.forEach { schedule(c, it) }
+              }
+
+              /** Thời điểm kích hoạt kế tiếp. minLead > 0 để tránh kích hoạt lại ngay sau khi vừa đổ chuông. */
+              fun nextTrigger(a: Alarm, minLead: Long = 0L): Long {
+                  val cal = Calendar.getInstance()
+                  cal.set(Calendar.HOUR_OF_DAY, a.hour)
+                  cal.set(Calendar.MINUTE, a.minute)
+                  cal.set(Calendar.SECOND, 0)
+                  cal.set(Calendar.MILLISECOND, 0)
+                  val mask = if (a.days and ALL_DAYS == 0) ALL_DAYS else a.days
+                  val limit = System.currentTimeMillis() + minLead
+                  for (i in 0..8) {
+                      val dow = cal.get(Calendar.DAY_OF_WEEK) // CN=1, T2=2 ... T7=7
+                      val bit = (dow + 5) % 7                 // T2=0 ... CN=6
+                      if (cal.timeInMillis > limit && (mask and (1 shl bit)) != 0) return cal.timeInMillis
+                      cal.add(Calendar.DAY_OF_YEAR, 1)
+                  }
+                  return cal.timeInMillis
+              }
+
+              private fun pending(c: Context, a: Alarm): PendingIntent {
+                  val i = Intent(c, AlarmReceiver::class.java).putExtra("id", a.id)
+                  return PendingIntent.getBroadcast(
+                      c, a.id, i, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+                  )
+              }
+
+              private fun showIntent(c: Context): PendingIntent =
+                  PendingIntent.getActivity(
+                      c, 0, Intent(c, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE
+                  )
+
+              fun schedule(c: Context, a: Alarm, minLead: Long = 0L) {
+                  val am = c.getSystemService(Context.ALARM_SERVICE) as AlarmManager
+                  am.setAlarmClock(
+                      AlarmManager.AlarmClockInfo(nextTrigger(a, minLead), showIntent(c)),
+                      pending(c, a)
+                  )
+              }
+
+              fun cancel(c: Context, a: Alarm) {
+                  val am = c.getSystemService(Context.ALARM_SERVICE) as AlarmManager
+                  am.cancel(pending(c, a))
+              }
+
+              /** Báo lại sau 5 phút. */
+              fun snooze(c: Context) {
+                  val am = c.getSystemService(Context.ALARM_SERVICE) as AlarmManager
+                  val i = Intent(c, AlarmReceiver::class.java).putExtra("id", SNOOZE_ID)
+                  val pi = PendingIntent.getBroadcast(
+                      c, SNOOZE_REQUEST, i, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+                  )
+                  am.setAlarmClock(
+                      AlarmManager.AlarmClockInfo(System.currentTimeMillis() + 5 * 60_000L, showIntent(c)),
+                      pi
+                  )
+              }
+          }
+          EOF
+          cat > AlarmApp/app/src/main/java/com/example/alarmweather/AlarmReceiver.kt <<'EOF'
+          package com.example.alarmweather
+
+          import android.content.BroadcastReceiver
+          import android.content.Context
+          import android.content.Intent
+
+          class AlarmReceiver : BroadcastReceiver() {
+
+              override fun onReceive(context: Context, intent: Intent) {
+                  val id = intent.getIntExtra("id", -1)
+
+                  if (id == AlarmStore.SNOOZE_ID) {
+                      ring(context, "Báo lại")
+                      return
+                  }
+
+                  val alarm = AlarmStore.load(context).firstOrNull { it.id == id } ?: return
+                  if (!alarm.enabled) return
+
+                  // Lặp lại mỗi ngày: đặt luôn lần kế tiếp
+                  AlarmStore.schedule(context, alarm, 60_000L)
+                  ring(context, alarm.label())
+              }
+
+              private fun ring(context: Context, label: String) {
+                  val svc = Intent(context, AlarmService::class.java).putExtra("label", label)
+                  context.startForegroundService(svc)
+              }
+          }
+          EOF
+          cat > AlarmApp/app/src/main/java/com/example/alarmweather/BootReceiver.kt <<'EOF'
+          package com.example.alarmweather
+
+          import android.content.BroadcastReceiver
+          import android.content.Context
+          import android.content.Intent
+
+          class BootReceiver : BroadcastReceiver() {
+
+              override fun onReceive(context: Context, intent: Intent) {
+                  if (intent.action == Intent.ACTION_BOOT_COMPLETED) {
+                      AlarmStore.rescheduleAll(context)
+                  }
+              }
+          }
+          EOF
+          cat > AlarmApp/app/src/main/java/com/example/alarmweather/AlarmService.kt <<'EOF'
+          package com.example.alarmweather
+
+          import android.app.Notification
+          import android.app.NotificationChannel
+          import android.app.NotificationManager
+          import android.app.PendingIntent
+          import android.app.Service
+          import android.content.Intent
+          import android.content.pm.ServiceInfo
+          import android.media.AudioAttributes
+          import android.media.Ringtone
+          import android.media.RingtoneManager
+          import android.os.Build
+          import android.os.Handler
+          import android.os.IBinder
+          import android.os.Looper
+          import android.os.VibrationEffect
+          import android.os.Vibrator
+          import android.os.VibratorManager
+          import android.speech.tts.TextToSpeech
+          import android.speech.tts.UtteranceProgressListener
+          import java.util.Locale
+
+          class AlarmService : Service() {
+
+              companion object {
+                  const val ACTION_STOP = "com.example.alarmweather.STOP"
+                  const val ACTION_SNOOZE = "com.example.alarmweather.SNOOZE"
+                  private const val CHANNEL = "alarm_ring"
+                  // Chỉnh giọng đọc: pitch càng cao càng "thanh/dễ thương", rate < 1 là đọc chậm hơn
+                  private const val VOICE_PITCH = 1.45f
+                  private const val VOICE_RATE = 0.92f
+                  private const val AUTO_STOP_MS = 120_000L
+
+                  /** Activity báo thức đăng ký để tự đóng khi dịch vụ dừng. */
+                  @Volatile
+                  var onStopped: (() -> Unit)? = null
+
+                  /** Gọi khi đã lấy xong thời tiết. */
+                  @Volatile
+                  var onBriefing: ((String) -> Unit)? = null
+
+                  /** Đoạn báo thời tiết (null = đang tải). */
+                  @Volatile
+                  var briefing: String? = null
+              }
+
+              private var ringtone: Ringtone? = null
+              private var vibrator: Vibrator? = null
+              private val handler = Handler(Looper.getMainLooper())
+              private val autoStop = Runnable { stopSelf() }
+
+              private var ringing = false
+              private var destroyed = false
+              private var label = ""
+              private val speakAgain = Runnable { speakCycle() }
+
+              private var tts: TextToSpeech? = null
+              private var ttsState = 0 // 0 = đang khởi tạo, 1 = sẵn sàng, 2 = không dùng được
+              private var speakQueued = false
+
+              override fun onBind(intent: Intent?): IBinder? = null
+
+              override fun onCreate() {
+                  super.onCreate()
+                  val nm = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
+                  val channel = NotificationChannel(CHANNEL, "Báo thức", NotificationManager.IMPORTANCE_HIGH)
+                  channel.setSound(null, null)
+                  nm.createNotificationChannel(channel)
+              }
+
+              override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+                  when (intent?.action) {
+                      ACTION_STOP -> {
+                          onStopAction()
+                          return START_NOT_STICKY
+                      }
+                      ACTION_SNOOZE -> {
+                          AlarmStore.snooze(this)
+                          stopSelf()
+                          return START_NOT_STICKY
+                      }
+                  }
+                  startRinging(intent?.getStringExtra("label") ?: "")
+                  return START_NOT_STICKY
+              }
+
+              // ---------- Đổ chuông ----------
+              @Suppress("DEPRECATION")
+              private fun startRinging(label: String) {
+                  stopSound()
+                  this.label = label
+                  ringing = true
+                  briefing = null
+
+                  val n = buildNotification("⏳ Đang lấy thời tiết…")
+                  if (Build.VERSION.SDK_INT >= 34) {
+                      startForeground(2, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK)
+                  } else {
+                      startForeground(2, n)
+                  }
+
+                  // Âm thanh
+                  val uri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM)
+                      ?: RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE)
+                  val rt = RingtoneManager.getRingtone(this, uri)
+                  if (rt != null) {
+                      rt.audioAttributes = AudioAttributes.Builder()
+                          .setUsage(AudioAttributes.USAGE_ALARM)
+                          .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                          .build()
+                      if (Build.VERSION.SDK_INT >= 28) rt.isLooping = true
+                      rt.play()
+                  }
+                  ringtone = rt
+
+                  // Rung
+                  val v: Vibrator? = if (Build.VERSION.SDK_INT >= 31) {
+                      (getSystemService(VIBRATOR_MANAGER_SERVICE) as VibratorManager).defaultVibrator
+                  } else {
+                      getSystemService(VIBRATOR_SERVICE) as Vibrator
+                  }
+                  v?.vibrate(VibrationEffect.createWaveform(longArrayOf(0, 600, 400), 0))
+                  vibrator = v
+
+                  handler.removeCallbacks(autoStop)
+                  handler.postDelayed(autoStop, AUTO_STOP_MS)
+
+                  if (tts == null) initTts()
+                  fetchBriefing()
+              }
+
+              @Suppress("DEPRECATION")
+              private fun buildNotification(text: String): Notification {
+                  val full = PendingIntent.getActivity(
+                      this, 1,
+                      Intent(this, AlarmActivity::class.java)
+                          .putExtra("label", label)
+                          .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+                      PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+                  )
+                  val stop = PendingIntent.getService(
+                      this, 2,
+                      Intent(this, AlarmService::class.java).setAction(ACTION_STOP),
+                      PendingIntent.FLAG_IMMUTABLE
+                  )
+                  val snooze = PendingIntent.getService(
+                      this, 3,
+                      Intent(this, AlarmService::class.java).setAction(ACTION_SNOOZE),
+                      PendingIntent.FLAG_IMMUTABLE
+                  )
+                  return Notification.Builder(this, CHANNEL)
+                      .setSmallIcon(android.R.drawable.ic_lock_idle_alarm)
+                      .setContentTitle("⏰ Báo thức $label")
+                      .setContentText(text)
+                      .setStyle(Notification.BigTextStyle().bigText(text))
+                      .setCategory(Notification.CATEGORY_ALARM)
+                      .setOngoing(true)
+                      .setContentIntent(full)
+                      .setFullScreenIntent(full, true)
+                      .addAction(android.R.drawable.ic_media_pause, "Báo lại 5 phút", snooze)
+                      .addAction(android.R.drawable.ic_delete, "Tắt", stop)
+                      .build()
+              }
+
+              private fun updateNotification(text: String) {
+                  val nm = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
+                  nm.notify(2, buildNotification(text))
+              }
+
+              private fun stopSound() {
+                  ringtone?.stop()
+                  ringtone = null
+                  vibrator?.cancel()
+                  vibrator = null
+              }
+
+              // ---------- Thời tiết ----------
+              private fun fetchBriefing() {
+                  val city = getSharedPreferences("app", MODE_PRIVATE).getString("city", "Hanoi") ?: "Hanoi"
+                  Thread {
+                      val res: Pair<String, Boolean> = try {
+                          Pair(Weather.briefing(Weather.fetch(city)), true)
+                      } catch (e: Exception) {
+                          Pair(Weather.fallback(), true)
+                      }
+                      handler.post {
+                          if (!destroyed) onBriefingReady(res.first, res.second)
+                      }
+                  }.start()
+              }
+
+              private fun onBriefingReady(text: String, ok: Boolean) {
+                  briefing = text
+                  updateNotification(text)
+                  onBriefing?.invoke(text)
+                  if (ok && ringing) speakCycle()
+              }
+
+              // ---------- Bấm "Tắt": dừng hết ----------
+              private fun onStopAction() {
+                  ringing = false
+                  handler.removeCallbacks(speakAgain)
+                  tts?.stop()
+                  stopSound()
+                  stopSelf()
+              }
+
+              /** Tạm dừng chuông, đọc thời tiết; đọc xong chuông kêu lại và lặp lại sau ít giây. */
+              private fun speakCycle() {
+                  if (!ringing || destroyed) return
+                  val text = briefing ?: return
+                  when (ttsState) {
+                      0 -> speakQueued = true
+                      1 -> {
+                          ringtone?.stop()
+                          tts?.speak(text.replace("onichan", "ô ni chan"), TextToSpeech.QUEUE_FLUSH, null, "brief")
+                      }
+                      else -> {}
+                  }
+              }
+
+              private fun afterSpeak() {
+                  if (!ringing || destroyed) return
+                  ringtone?.play()
+                  handler.removeCallbacks(speakAgain)
+                  handler.postDelayed(speakAgain, 12_000L)
+              }
+
+              private fun initTts() {
+                  tts = TextToSpeech(this) { status ->
+                      val t = tts
+                      var ok = false
+                      if (status == TextToSpeech.SUCCESS && t != null) {
+                          val r = t.setLanguage(Locale("vi", "VN"))
+                          if (r != TextToSpeech.LANG_MISSING_DATA && r != TextToSpeech.LANG_NOT_SUPPORTED) {
+                              t.setPitch(VOICE_PITCH)
+                              t.setSpeechRate(VOICE_RATE)
+                              t.setAudioAttributes(
+                                  AudioAttributes.Builder()
+                                      .setUsage(AudioAttributes.USAGE_ALARM)
+                                      .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                                      .build()
+                              )
+                              t.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+                                  override fun onStart(utteranceId: String?) {}
+                                  override fun onDone(utteranceId: String?) {
+                                      handler.post { afterSpeak() }
+                                  }
+
+                                  @Suppress("OVERRIDE_DEPRECATION")
+                                  override fun onError(utteranceId: String?) {
+                                      handler.post { afterSpeak() }
+                                  }
+                              })
+                              ok = true
+                          }
+                      }
+                      ttsState = if (ok) 1 else 2
+                      if (speakQueued) {
+                          speakQueued = false
+                          speakCycle()
+                      }
+                  }
+              }
+
+              override fun onDestroy() {
+                  destroyed = true
+                  handler.removeCallbacksAndMessages(null)
+                  stopSound()
+                  tts?.stop()
+                  tts?.shutdown()
+                  tts = null
+                  onStopped?.invoke()
+                  super.onDestroy()
+              }
+          }
+          EOF
+          cat > AlarmApp/app/src/main/java/com/example/alarmweather/AlarmActivity.kt <<'EOF'
+          package com.example.alarmweather
+
+          import android.app.Activity
+          import android.content.Intent
+          import android.graphics.Color
+          import android.graphics.Typeface
+          import android.os.Build
+          import android.os.Bundle
+          import android.view.Gravity
+          import android.view.ViewGroup
+          import android.view.WindowManager
+          import android.widget.Button
+          import android.widget.LinearLayout
+          import android.widget.ScrollView
+          import android.widget.TextView
+
+          /** Màn hình báo thức hiện toàn màn hình, kể cả khi đang khóa máy. */
+          class AlarmActivity : Activity() {
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  if (Build.VERSION.SDK_INT >= 27) {
+                      setShowWhenLocked(true)
+                      setTurnScreenOn(true)
+                  }
+                  window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+
+                  val label = intent.getStringExtra("label") ?: ""
+                  val d = resources.displayMetrics.density
+                  val pad = (24 * d).toInt()
+
+                  val root = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      gravity = Gravity.CENTER
+                      setPadding(pad, pad, pad, pad)
+                  }
+
+                  root.addView(TextView(this).apply {
+                      text = "⏰"
+                      textSize = 56f
+                      gravity = Gravity.CENTER
+                  })
+                  root.addView(TextView(this).apply {
+                      text = label
+                      textSize = 56f
+                      setTextColor(Color.WHITE)
+                      typeface = Typeface.DEFAULT_BOLD
+                      gravity = Gravity.CENTER
+                  })
+
+                  val brief = TextView(this).apply {
+                      text = AlarmService.briefing ?: "⏳ Đang lấy thời tiết…"
+                      textSize = 18f
+                      setTextColor(Color.WHITE)
+                      gravity = Gravity.CENTER
+                      setLineSpacing(0f, 1.25f)
+                      setPadding(0, (24 * d).toInt(), 0, 0)
+                  }
+                  root.addView(brief)
+
+                  val buttons = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+                  root.addView(
+                      buttons,
+                      LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+                  )
+
+                  fun addButton(text: String, color: Int, onClick: () -> Unit) {
+                      val b = Button(this).apply {
+                          this.text = text
+                          textSize = 18f
+                          setTextColor(Color.WHITE)
+                          setBackgroundColor(color)
+                          setOnClickListener { onClick() }
+                      }
+                      val lp = LinearLayout.LayoutParams(
+                          ViewGroup.LayoutParams.MATCH_PARENT, (64 * d).toInt()
+                      )
+                      lp.topMargin = (20 * d).toInt()
+                      buttons.addView(b, lp)
+                  }
+
+                  addButton("Báo lại 5 phút", 0xFF3B4A6B.toInt()) {
+                      startService(
+                          Intent(this@AlarmActivity, AlarmService::class.java).setAction(AlarmService.ACTION_SNOOZE)
+                      )
+                      finish()
+                  }
+                  addButton("Tắt báo thức", 0xFFD9534F.toInt()) {
+                      startService(
+                          Intent(this@AlarmActivity, AlarmService::class.java).setAction(AlarmService.ACTION_STOP)
+                      )
+                      finish()
+                  }
+
+                  setContentView(ScrollView(this).apply {
+                      setBackgroundColor(Color.parseColor("#0B1020"))
+                      isFillViewport = true
+                      addView(root)
+                  })
+
+                  AlarmService.onBriefing = { t -> runOnUiThread { brief.text = t } }
+                  AlarmService.onStopped = { runOnUiThread { finish() } }
+              }
+
+              override fun onDestroy() {
+                  AlarmService.onBriefing = null
+                  AlarmService.onStopped = null
+                  super.onDestroy()
+              }
+          }
+          EOF
+          cat > AlarmApp/app/src/main/java/com/example/alarmweather/MainActivity.kt <<'EOF'
+          package com.example.alarmweather
+
+          import android.Manifest
+          import android.app.Activity
+          import android.app.AlertDialog
+          import android.app.NotificationManager
+          import android.app.TimePickerDialog
+          import android.content.Intent
+          import android.content.pm.PackageManager
+          import android.graphics.Color
+          import android.graphics.Typeface
+          import android.graphics.drawable.GradientDrawable
+          import android.net.Uri
+          import android.os.Build
+          import android.os.Bundle
+          import android.provider.Settings
+          import android.view.Gravity
+          import android.view.View
+          import android.view.ViewGroup
+          import android.view.inputmethod.EditorInfo
+          import android.view.inputmethod.InputMethodManager
+          import android.widget.Button
+          import android.widget.EditText
+          import android.widget.LinearLayout
+          import android.widget.ScrollView
+          import android.widget.Switch
+          import android.widget.TextView
+          import android.widget.Toast
+          import java.util.Calendar
+          import kotlin.math.roundToInt
+
+          private const val MATCH = ViewGroup.LayoutParams.MATCH_PARENT
+          private const val WRAP = ViewGroup.LayoutParams.WRAP_CONTENT
+
+          class MainActivity : Activity() {
+
+              private lateinit var cityInput: EditText
+              private lateinit var cityView: TextView
+              private lateinit var tempView: TextView
+              private lateinit var detailView: TextView
+              private lateinit var alarmList: LinearLayout
+              private lateinit var fsiButton: Button
+
+              private val prefs by lazy { getSharedPreferences("app", MODE_PRIVATE) }
+
+              private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
+
+              private fun card(): LinearLayout = LinearLayout(this).apply {
+                  orientation = LinearLayout.VERTICAL
+                  setPadding(dp(16), dp(16), dp(16), dp(16))
+                  background = GradientDrawable().apply {
+                      setColor(Color.WHITE)
+                      cornerRadius = dp(16).toFloat()
+                  }
+              }
+
+              private fun cardParams(): LinearLayout.LayoutParams =
+                  LinearLayout.LayoutParams(MATCH, WRAP).apply { topMargin = dp(12) }
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+
+                  val root = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      setPadding(dp(16), dp(36), dp(16), dp(24))
+                  }
+                  root.addView(TextView(this).apply {
+                      text = "Báo thức & Thời tiết"
+                      textSize = 24f
+                      typeface = Typeface.DEFAULT_BOLD
+                      setTextColor(Color.BLACK)
+                  })
+
+                  // ---------- Thời tiết ----------
+                  val wc = card()
+                  wc.addView(TextView(this).apply {
+                      text = "🌤️ Thời tiết"
+                      textSize = 16f
+                      setTextColor(Color.GRAY)
+                  })
+
+                  cityInput = EditText(this).apply {
+                      hint = "Tên thành phố (vd: Hanoi, Nha Trang)"
+                      setSingleLine(true)
+                      imeOptions = EditorInfo.IME_ACTION_SEARCH
+                      setText(prefs.getString("city", "Hanoi"))
+                      setOnEditorActionListener { _, _, _ ->
+                          search()
+                          true
+                      }
+                  }
+                  val goBtn = Button(this).apply {
+                      text = "Xem"
+                      setOnClickListener { search() }
+                  }
+                  val searchRow = LinearLayout(this).apply {
+                      orientation = LinearLayout.HORIZONTAL
+                      gravity = Gravity.CENTER_VERTICAL
+                  }
+                  searchRow.addView(cityInput, LinearLayout.LayoutParams(0, WRAP, 1f))
+                  searchRow.addView(goBtn)
+                  wc.addView(searchRow)
+
+                  cityView = TextView(this).apply {
+                      textSize = 18f
+                      typeface = Typeface.DEFAULT_BOLD
+                      setTextColor(Color.BLACK)
+                  }
+                  tempView = TextView(this).apply {
+                      textSize = 52f
+                      setTextColor(Color.BLACK)
+                  }
+                  detailView = TextView(this).apply {
+                      textSize = 15f
+                      setTextColor(0xFF333333.toInt())
+                      setLineSpacing(0f, 1.2f)
+                  }
+                  wc.addView(cityView)
+                  wc.addView(tempView)
+                  wc.addView(detailView)
+                  root.addView(wc, cardParams())
+
+                  // ---------- Báo thức ----------
+                  val ac = card()
+                  ac.addView(TextView(this).apply {
+                      text = "⏰ Báo thức"
+                      textSize = 16f
+                      setTextColor(Color.GRAY)
+                  })
+                  alarmList = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+                  ac.addView(alarmList)
+                  ac.addView(Button(this).apply {
+                      text = "➕ Thêm báo thức"
+                      setOnClickListener { pickTime() }
+                  })
+                  ac.addView(Button(this).apply {
+                      text = "🔔 Thử báo thức ngay"
+                      setOnClickListener {
+                          startForegroundService(
+                              Intent(this@MainActivity, AlarmService::class.java).putExtra("label", "Thử")
+                          )
+                      }
+                  })
+                  fsiButton = Button(this).apply {
+                      text = "Cho phép báo thức hiện toàn màn hình"
+                      visibility = View.GONE
+                      setOnClickListener {
+                          if (Build.VERSION.SDK_INT >= 34) {
+                              startActivity(
+                                  Intent(
+                                      Settings.ACTION_MANAGE_APP_USE_FULL_SCREEN_INTENT,
+                                      Uri.parse("package:$packageName")
+                                  )
+                              )
+                          }
+                      }
+                  }
+                  ac.addView(fsiButton)
+                  root.addView(ac, cardParams())
+
+                  setContentView(ScrollView(this).apply {
+                      setBackgroundColor(0xFFF2F4F7.toInt())
+                      addView(root)
+                  })
+
+                  if (Build.VERSION.SDK_INT >= 33 &&
+                      checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+                  ) {
+                      requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 1)
+                  }
+
+                  loadWeather(cityInput.text.toString().trim().ifEmpty { "Hanoi" })
+              }
+
+              override fun onResume() {
+                  super.onResume()
+                  renderAlarms()
+                  if (Build.VERSION.SDK_INT >= 34) {
+                      val nm = getSystemService(NotificationManager::class.java)
+                      fsiButton.visibility = if (nm.canUseFullScreenIntent()) View.GONE else View.VISIBLE
+                  }
+              }
+
+              // ---------- Thời tiết ----------
+              private fun search() {
+                  val city = cityInput.text.toString().trim()
+                  if (city.isEmpty()) return
+                  prefs.edit().putString("city", city).apply()
+                  val imm = getSystemService(INPUT_METHOD_SERVICE) as InputMethodManager
+                  imm.hideSoftInputFromWindow(cityInput.windowToken, 0)
+                  loadWeather(city)
+              }
+
+              private fun loadWeather(city: String) {
+                  cityView.text = "Đang tải…"
+                  tempView.text = ""
+                  detailView.text = ""
+                  Thread {
+                      try {
+                          val r = Weather.fetch(city)
+                          val lines = ArrayList<String>()
+                          lines.add(Weather.describe(r.code))
+                          lines.add(
+                              "Cảm giác như ${r.feels.roundToInt()}°C · Độ ẩm ${r.humidity}% · Gió ${r.wind.roundToInt()} km/h"
+                          )
+                          val adv = Weather.advice(r)
+                          if (adv.isNotEmpty()) {
+                              lines.add("")
+                              lines.add("💡 $adv")
+                          }
+                          lines.add("")
+                          lines.add("Dự báo:")
+                          r.days.forEachIndexed { i, day ->
+                              val name = if (i == 0) "Hôm nay" else Weather.shortDate(day.date)
+                              lines.add(
+                                  "$name   ${Weather.describe(day.code)}   ${day.min.roundToInt()}° / ${day.max.roundToInt()}°"
+                              )
+                          }
+                          runOnUiThread {
+                              cityView.text = r.city
+                              tempView.text = "${r.temp.roundToInt()}°C"
+                              detailView.text = lines.joinToString("\n")
+                          }
+                      } catch (e: Exception) {
+                          runOnUiThread {
+                              cityView.text = ""
+                              detailView.text = "⚠️ " + (e.message ?: "Không tải được, kiểm tra mạng nhé")
+                          }
+                      }
+                  }.start()
+              }
+
+              // ---------- Báo thức ----------
+              private fun pickTime() {
+                  val now = Calendar.getInstance()
+                  TimePickerDialog(this, { _, h, m ->
+                      pickDays(ALL_DAYS, "Lặp vào những ngày nào?") { days ->
+                          val a = AlarmStore.add(this, h, m, days)
+                          val mins = (AlarmStore.nextTrigger(a) - System.currentTimeMillis()) / 60000
+                          Toast.makeText(
+                              this,
+                              "Báo thức sau ${mins / 60} giờ ${mins % 60} phút",
+                              Toast.LENGTH_LONG
+                          ).show()
+                          renderAlarms()
+                      }
+                  }, now.get(Calendar.HOUR_OF_DAY), now.get(Calendar.MINUTE), true).show()
+              }
+
+              /** Hộp chọn ngày lặp (tick ngày nào thì báo thức kêu ngày đó). */
+              private fun pickDays(current: Int, title: String, onOk: (Int) -> Unit) {
+                  val names = arrayOf("Thứ 2", "Thứ 3", "Thứ 4", "Thứ 5", "Thứ 6", "Thứ 7", "Chủ nhật")
+                  val checked = BooleanArray(7) { (current and (1 shl it)) != 0 }
+                  AlertDialog.Builder(this)
+                      .setTitle(title)
+                      .setMultiChoiceItems(names, checked) { _, i, on -> checked[i] = on }
+                      .setPositiveButton("OK") { _, _ ->
+                          var d = 0
+                          for (i in 0..6) if (checked[i]) d = d or (1 shl i)
+                          onOk(if (d == 0) ALL_DAYS else d)
+                      }
+                      .setNeutralButton("T2 - T6") { _, _ -> onOk(31) }
+                      .setNegativeButton("Hủy", null)
+                      .show()
+              }
+
+              private fun renderAlarms() {
+                  alarmList.removeAllViews()
+                  val list = AlarmStore.load(this)
+                  if (list.isEmpty()) {
+                      alarmList.addView(TextView(this).apply {
+                          text = "Chưa có báo thức nào"
+                          setTextColor(Color.GRAY)
+                          setPadding(0, dp(8), 0, dp(8))
+                      })
+                      return
+                  }
+                  list.sortedWith(compareBy({ it.hour }, { it.minute })).forEach { a ->
+                      val row = LinearLayout(this).apply {
+                          orientation = LinearLayout.HORIZONTAL
+                          gravity = Gravity.CENTER_VERTICAL
+                          setPadding(0, dp(6), 0, dp(6))
+                      }
+                      val time = TextView(this).apply {
+                          text = a.label()
+                          textSize = 30f
+                          setTextColor(if (a.enabled) Color.BLACK else Color.GRAY)
+                      }
+                      val daysView = TextView(this).apply {
+                          text = a.daysText() + "  ✏️"
+                          textSize = 13f
+                          setTextColor(0xFF1565C0.toInt())
+                      }
+                      val left = LinearLayout(this).apply {
+                          orientation = LinearLayout.VERTICAL
+                          addView(time)
+                          addView(daysView)
+                          setOnClickListener {
+                              pickDays(a.days, "Lặp vào những ngày nào?") { d ->
+                                  AlarmStore.setDays(this@MainActivity, a.id, d)
+                                  renderAlarms()
+                              }
+                          }
+                      }
+                      val sw = Switch(this).apply {
+                          isChecked = a.enabled
+                          setOnCheckedChangeListener { _, on ->
+                              AlarmStore.setEnabled(this@MainActivity, a.id, on)
+                              time.setTextColor(if (on) Color.BLACK else Color.GRAY)
+                          }
+                      }
+                      val del = Button(this).apply {
+                          text = "Xóa"
+                          setOnClickListener {
+                              AlarmStore.remove(this@MainActivity, a.id)
+                              renderAlarms()
+                          }
+                      }
+                      row.addView(left, LinearLayout.LayoutParams(0, WRAP, 1f))
+                      row.addView(sw)
+                      row.addView(del)
+                      alarmList.addView(row)
+                  }
+              }
+          }
+          EOF
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+      - run: gradle assembleDebug -p AlarmApp
+      - uses: actions/upload-artifact@v4
+        with:
+          name: alarm-weather-apk
+          path: AlarmApp/app/build/outputs/apk/debug/app-debug.apk
